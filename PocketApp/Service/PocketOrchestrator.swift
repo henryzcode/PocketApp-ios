@@ -10,6 +10,7 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
     let linkClient: PocketLinkClient
 
     @Published var activityStatus: String = "待机中"
+    @Published var envSyncStatus: String = "未同步"
     @Published var linkStatus = LinkStatus()
 
     private var activeTurnTask: Task<Void, Never>?
@@ -64,6 +65,60 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
         Task { @MainActor in
             self.activityStatus = connected ? "ESP32 已接入（手机接管）" : "等待 ESP32 连接"
         }
+    }
+
+    nonisolated func pocketLinkDidReceiveEnvPushAck(ok: Bool, message: String) {
+        Task { @MainActor in
+            self.envSyncStatus = ok ? "推送成功：\(message)" : "推送失败：\(message)"
+        }
+    }
+
+    nonisolated func pocketLinkDidReceiveEnvPullResp(ok: Bool, saltB64: String, ivB64: String, dataB64: String, message: String) {
+        Task { @MainActor in
+            guard ok else {
+                self.envSyncStatus = "拉取失败：\(message.isEmpty ? "配对密码错误" : message)"
+                return
+            }
+            let mac = self.linkStatus.esp32Mac
+            let pin = self.settings.config.pairPin.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let plaintext = EnvCrypto.decrypt(pin: pin, macLower: mac, saltB64: saltB64, ivB64: ivB64, dataB64: dataB64) else {
+                self.envSyncStatus = "解密失败：请检查配对密码是否与 ESP32 一致"
+                return
+            }
+            let (nextCfg, count) = EnvCrypto.applyEnvJson(plaintext, to: self.settings.config)
+            self.settings.config = nextCfg
+            self.envSyncStatus = "已从 ESP32 硬件 AES-256-GCM 解密并导入 \(count) 项配置"
+        }
+    }
+
+    func pushEncryptedEnvToEsp32(wifiSsid: String = "", wifiPassword: String = "") {
+        guard linkStatus.connected, !linkStatus.esp32Mac.isEmpty else {
+            envSyncStatus = "ESP32 未连接（请先连接后再加密推送）"
+            return
+        }
+        let pin = settings.config.pairPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let json = EnvCrypto.buildEnvJson(cfg: settings.config, wifiSsid: wifiSsid, wifiPassword: wifiPassword)
+        guard let pkt = EnvCrypto.encrypt(pin: pin, macLower: linkStatus.esp32Mac, plaintext: json) else {
+            envSyncStatus = "加密失败"
+            return
+        }
+        envSyncStatus = "正在 AES-256-GCM 加密推送配置..."
+        linkClient.sendEnvPush(pkt)
+    }
+
+    func pullEncryptedEnvFromEsp32() {
+        guard linkStatus.connected, !linkStatus.esp32Mac.isEmpty else {
+            envSyncStatus = "ESP32 未连接（请先连接后再拉取）"
+            return
+        }
+        let pin = settings.config.pairPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let challenge = "{\"op\":\"pull\",\"ts\":\(Int(Date().timeIntervalSince1970))}"
+        guard let pkt = EnvCrypto.encrypt(pin: pin, macLower: linkStatus.esp32Mac, plaintext: challenge) else {
+            envSyncStatus = "加密认证请求失败"
+            return
+        }
+        envSyncStatus = "正在向 ESP32 发起加密拉取认证..."
+        linkClient.sendEnvPull(pkt)
     }
 
     nonisolated func pocketLinkDidReceiveAudio(pcm16: Data, sampleRate: Int, durationMs: Int) {

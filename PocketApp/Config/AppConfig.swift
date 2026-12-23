@@ -46,6 +46,7 @@ struct AppConfig: Codable, Equatable {
     var manualEsp32Ip: String = ""
     var wsPort: Int = 8765
     var beaconPort: Int = 8766
+    var pairPin: String = "884812"
 
     var hasVolcLlm: Bool { !volcLlmApiKey.isEmpty && !volcLlmModel.isEmpty }
     var hasVolcSpeech: Bool { !volcAppId.isEmpty && !volcAccessToken.isEmpty }

@@ -9,6 +9,7 @@ struct LinkStatus: Equatable {
     var esp32Ip: String = ""
     var esp32Port: Int = 8765
     var esp32Device: String = ""
+    var esp32Mac: String = ""
     var esp32IntHeap: Int = 0
     var statusText: String = "正在搜索 PocketAI..."
 }
@@ -18,6 +19,8 @@ protocol PocketLinkDelegate: AnyObject {
     func pocketLinkDidReceiveAudio(pcm16: Data, sampleRate: Int, durationMs: Int)
     func pocketLinkDidBargeIn(word: String)
     func pocketLinkConnectionChanged(_ connected: Bool)
+    func pocketLinkDidReceiveEnvPushAck(ok: Bool, message: String)
+    func pocketLinkDidReceiveEnvPullResp(ok: Bool, saltB64: String, ivB64: String, dataB64: String, message: String)
 }
 
 final class PocketLinkClient: ObservableObject {
@@ -133,6 +136,26 @@ final class PocketLinkClient: ObservableObject {
 
     func sendError(_ message: String, speak: Bool = true) {
         sendJson(["type": "error", "message": message, "speak": speak])
+    }
+
+    func sendEnvPush(_ packet: EncryptedEnvPacket) {
+        sendJson([
+            "type": "env_push",
+            "alg": "aes-256-gcm",
+            "salt": packet.saltB64,
+            "iv": packet.ivB64,
+            "data": packet.dataB64
+        ])
+    }
+
+    func sendEnvPull(_ challenge: EncryptedEnvPacket) {
+        sendJson([
+            "type": "env_pull",
+            "alg": "aes-256-gcm",
+            "salt": challenge.saltB64,
+            "iv": challenge.ivB64,
+            "data": challenge.dataB64
+        ])
     }
 
     private func sendJson(_ dict: [String: Any]) {
@@ -345,16 +368,33 @@ final class PocketLinkClient: ObservableObject {
         case "hello_ack":
             connecting = false
             let dev = (obj["device"] as? String) ?? "PocketAI-ESP32S3"
+            let mac = ((obj["mac"] as? String) ?? "").lowercased()
             let heap = (obj["int_heap"] as? Int) ?? 0
             updateStatus { s in
                 s.connected = true
                 s.esp32Ip = self.targetIp
                 s.esp32Port = self.targetPort
                 s.esp32Device = dev
+                s.esp32Mac = mac
                 s.esp32IntHeap = heap
                 s.statusText = "已连接 \(dev) (\(self.targetIp))"
             }
             delegate?.pocketLinkConnectionChanged(true)
+
+        case "env_push_ack":
+            delegate?.pocketLinkDidReceiveEnvPushAck(
+                ok: (obj["ok"] as? Bool) ?? false,
+                message: (obj["message"] as? String) ?? ""
+            )
+
+        case "env_pull_resp":
+            delegate?.pocketLinkDidReceiveEnvPullResp(
+                ok: (obj["ok"] as? Bool) ?? false,
+                saltB64: (obj["salt"] as? String) ?? "",
+                ivB64: (obj["iv"] as? String) ?? "",
+                dataB64: (obj["data"] as? String) ?? "",
+                message: (obj["message"] as? String) ?? ""
+            )
 
         case "wake":
             delegate?.pocketLinkDidWake(

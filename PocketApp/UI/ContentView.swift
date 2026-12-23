@@ -216,6 +216,8 @@ private struct ControlTabView: View {
 private struct SettingsTabView: View {
     @ObservedObject var orchestrator: PocketOrchestrator
     @ObservedObject var store: SettingsStore
+    @State private var wifiSsid = ""
+    @State private var wifiPassword = ""
 
     init(orchestrator: PocketOrchestrator) {
         self.orchestrator = orchestrator
@@ -225,6 +227,24 @@ private struct SettingsTabView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("加密 .env 双向同步（硬件 AES-256-GCM）") {
+                    Text("使用 ESP32-S3 硬件 AES-256-GCM + SHA-256 加密传输（零常驻内存开销），配对密码需与 ESP32 settings.json 中 companion.pair_pin 一致。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField("配对密码 (PIN)", text: $store.config.pairPin)
+                    TextField("ESP32 Wi-Fi 名称（可选）", text: $wifiSsid)
+                    SecureField("ESP32 Wi-Fi 密码（可选）", text: $wifiPassword)
+                    Button("从 ESP32 加密拉取 .env") {
+                        orchestrator.pullEncryptedEnvFromEsp32()
+                    }
+                    Button("加密推送 .env 到 ESP32") {
+                        orchestrator.pushEncryptedEnvToEsp32(wifiSsid: wifiSsid, wifiPassword: wifiPassword)
+                    }
+                    Text("同步状态：\(orchestrator.envSyncStatus)")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+
                 Section("通道选择") {
                     Picker("LLM", selection: $store.config.llmProvider) {
                         ForEach(["auto", "volcengine", "gemini", "openai"], id: \.self) { Text($0) }

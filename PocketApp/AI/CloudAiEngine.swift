@@ -1,0 +1,368 @@
+import Foundation
+
+struct LlmTurnResult {
+    let replyText: String
+    let toolsUsed: [String]
+}
+
+final class CloudAiEngine {
+    private let toolExecutor: PhoneToolExecutor
+    private let systemTts = SystemTtsSynthesizer()
+    private let session: URLSession
+
+    init(toolExecutor: PhoneToolExecutor) {
+        self.toolExecutor = toolExecutor
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: cfg)
+    }
+
+    // MARK: - 1. Speech-to-Text (STT)
+
+    func transcribe(pcm16Mono: Data, sampleRate: Int, cfg: AppConfig) async -> Result<String, Error> {
+        let wav = AudioHelper.wrapPcmAsWav(pcm16Mono, sampleRate: sampleRate)
+        let useVolc: Bool = {
+            switch cfg.sttProvider {
+            case "volcengine": return true
+            case "groq", "openai": return false
+            default: return cfg.hasVolcSpeech
+            }
+        }()
+
+        if useVolc && cfg.hasVolcSpeech {
+            let res = await transcribeVolcengine(wav: wav, cfg: cfg)
+            if case .success = res { return res }
+            if cfg.hasGroq || cfg.hasOpenAi {
+                return await transcribeWhisper(wav: wav, cfg: cfg)
+            }
+            return res
+        }
+
+        if cfg.hasGroq || cfg.hasOpenAi {
+            return await transcribeWhisper(wav: wav, cfg: cfg)
+        }
+
+        return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [
+            NSLocalizedDescriptionKey: "请先在设置页配置火山引擎、Groq 或 OpenAI 语音识别密钥"
+        ]))
+    }
+
+    private func transcribeVolcengine(wav: Data, cfg: AppConfig) async -> Result<String, Error> {
+        guard let url = URL(string: cfg.volcSttUrl) else {
+            return .failure(NSError(domain: "PocketApp", code: -2, userInfo: [NSLocalizedDescriptionKey: "火山 STT URL 无效"]))
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(cfg.volcAppId, forHTTPHeaderField: "X-Api-App-Key")
+        req.setValue(cfg.volcAccessToken, forHTTPHeaderField: "X-Api-Access-Key")
+        req.setValue(cfg.volcSttResourceId, forHTTPHeaderField: "X-Api-Resource-Id")
+        req.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Request-Id")
+        req.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
+
+        let payload: [String: Any] = [
+            "user": ["uid": "pocketapp_ios"],
+            "audio": ["data": wav.base64EncodedString()],
+            "request": [
+                "model_name": "bigmodel",
+                "enable_itn": true,
+                "enable_punc": true
+            ]
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let http = resp as? HTTPURLResponse
+            let apiCode = http?.value(forHTTPHeaderField: "X-Api-Status-Code")
+            guard let status = http?.statusCode, (200..<300).contains(status),
+                  (apiCode == nil || apiCode == "20000000") else {
+                return .failure(NSError(domain: "PocketApp", code: http?.statusCode ?? -1, userInfo: [
+                    NSLocalizedDescriptionKey: "火山 STT 失败 (\(http?.statusCode ?? -1)/\(apiCode ?? ""))"
+                ]))
+            }
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let resultObj = obj?["result"] as? [String: Any]
+            let text = (resultObj?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .success(text)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func transcribeWhisper(wav: Data, cfg: AppConfig) async -> Result<String, Error> {
+        let useGroq = cfg.sttProvider == "groq" || (cfg.sttProvider == "auto" && cfg.hasGroq)
+        let urlStr = useGroq ? cfg.groqSttUrl : "\(cfg.openaiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/audio/transcriptions"
+        let apiKey = useGroq ? cfg.groqApiKey : cfg.openaiApiKey
+        let model = useGroq ? cfg.groqSttModel : "whisper-1"
+
+        guard let url = URL(string: urlStr) else {
+            return .failure(NSError(domain: "PocketApp", code: -2, userInfo: [NSLocalizedDescriptionKey: "STT URL 无效"]))
+        }
+        let boundary = "PocketAppBoundary-\(UUID().uuidString)"
+        var body = Data()
+        func addField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".data(using: .utf8)!)
+        }
+        addField("model", model)
+        addField("language", "zh")
+        body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
+        body.append(wav)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            guard (200..<300).contains(code) else {
+                return .failure(NSError(domain: "PocketApp", code: code, userInfo: [
+                    NSLocalizedDescriptionKey: "STT 失败 HTTP \(code)"
+                ]))
+            }
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let text = (obj?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .success(text)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    // MARK: - 2. LLM + Native Tool-Calling Loop
+
+    func chatWithTools(
+        userText: String,
+        history: [ChatEntry],
+        cfg: AppConfig,
+        onToolEvent: @escaping (String, String, String) async -> Void
+    ) async -> Result<LlmTurnResult, Error> {
+        guard let (urlStr, apiKey, model) = resolveLlmEndpoint(cfg),
+              let url = URL(string: urlStr) else {
+            return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "请先在设置页配置火山方舟 / Gemini / OpenAI 密钥"
+            ]))
+        }
+
+        var messages: [[String: Any]] = [["role": "system", "content": cfg.systemPrompt]]
+        for h in history {
+            messages.append(["role": h.role, "content": h.content])
+        }
+        messages.append(["role": "user", "content": userText])
+
+        let tools = toolExecutor.toolDefinitions()
+        var toolsUsed: [String] = []
+
+        for _ in 0..<5 {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            let payload: [String: Any] = [
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "temperature": 0.5
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+            do {
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                guard (200..<300).contains(code) else {
+                    let msg = String(data: data, encoding: .utf8)?.prefix(120) ?? ""
+                    return .failure(NSError(domain: "PocketApp", code: code, userInfo: [
+                        NSLocalizedDescriptionKey: "LLM HTTP \(code): \(msg)"
+                    ]))
+                }
+                guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let choices = root["choices"] as? [[String: Any]],
+                      let msg = choices.first?["message"] as? [String: Any] else {
+                    return .failure(NSError(domain: "PocketApp", code: -3, userInfo: [NSLocalizedDescriptionKey: "LLM 响应解析失败"]))
+                }
+
+                if let toolCalls = msg["tool_calls"] as? [[String: Any]], !toolCalls.isEmpty {
+                    messages.append(msg)
+                    for (idx, tc) in toolCalls.enumerated() {
+                        let callId = (tc["id"] as? String) ?? "call_\(idx)"
+                        let fn = tc["function"] as? [String: Any]
+                        let fnName = (fn?["name"] as? String) ?? ""
+                        let fnArgs = (fn?["arguments"] as? String) ?? "{}"
+
+                        await onToolEvent(fnName, "running", "正在执行 \(fnName)...")
+                        let res = await toolExecutor.execute(name: fnName, argsJson: fnArgs)
+                        toolsUsed.append("\(fnName): \(res.summary)")
+                        await onToolEvent(fnName, res.ok ? "done" : "error", res.summary)
+
+                        messages.append([
+                            "role": "tool",
+                            "tool_call_id": callId,
+                            "name": fnName,
+                            "content": res.payloadJson
+                        ])
+                    }
+                    continue
+                }
+
+                let reply = (msg["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reply.isEmpty {
+                    return .success(LlmTurnResult(replyText: reply, toolsUsed: toolsUsed))
+                }
+            } catch {
+                return .failure(error)
+            }
+        }
+        return .success(LlmTurnResult(replyText: "操作已完成。", toolsUsed: toolsUsed))
+    }
+
+    private func resolveLlmEndpoint(_ cfg: AppConfig) -> (String, String, String)? {
+        let p = cfg.llmProvider
+        if (p == "volcengine" || p == "auto") && cfg.hasVolcLlm {
+            return (cfg.volcLlmUrl, cfg.volcLlmApiKey, cfg.volcLlmModel)
+        }
+        if (p == "gemini" || p == "auto") && cfg.hasGemini {
+            return ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", cfg.geminiApiKey, cfg.geminiModel)
+        }
+        if (p == "openai" || p == "auto") && cfg.hasOpenAi {
+            let base = cfg.openaiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return ("\(base)/chat/completions", cfg.openaiApiKey, cfg.openaiModel)
+        }
+        return nil
+    }
+
+    // MARK: - 3. Text-to-Speech (TTS -> 16 kHz PCM)
+
+    func synthesizeSpeechPcm16k(text: String, cfg: AppConfig) async -> PcmAudio? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let p = cfg.ttsProvider
+
+        if (p == "volcengine" || p == "auto") && cfg.hasVolcSpeech {
+            if let audio = await synthesizeVolcenginePcm(text: text, cfg: cfg) { return audio }
+        }
+        if (p == "gemini" || p == "auto") && cfg.hasGemini {
+            if let audio = await synthesizeGeminiPcm(text: text, cfg: cfg) { return audio }
+        }
+        if (p == "openai" || p == "auto") && cfg.hasOpenAi {
+            if let audio = await synthesizeOpenAiPcm(text: text, cfg: cfg) { return audio }
+        }
+        return await systemTts.synthesizePcm16k(text: text, speechSpeed: cfg.speechSpeed)
+    }
+
+    private func synthesizeVolcenginePcm(text: String, cfg: AppConfig) async -> PcmAudio? {
+        guard let url = URL(string: cfg.volcTtsUrl) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        if cfg.volcTtsUrl.contains("/v3/") {
+            let rate = min(100, max(-50, Int((cfg.speechSpeed - 1.0) * 100.0)))
+            req.setValue(cfg.volcAppId, forHTTPHeaderField: "X-Api-App-Id")
+            req.setValue(cfg.volcAccessToken, forHTTPHeaderField: "X-Api-Access-Key")
+            req.setValue(cfg.volcTtsResourceId, forHTTPHeaderField: "X-Api-Resource-Id")
+            let body: [String: Any] = [
+                "user": ["uid": "pocketapp_ios"],
+                "req_params": [
+                    "text": text,
+                    "speaker": cfg.volcTtsVoice,
+                    "audio_params": [
+                        "format": "pcm",
+                        "sample_rate": 16000,
+                        "speech_rate": rate
+                    ]
+                ]
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code),
+                  let rawStr = String(data: data, encoding: .utf8) else { return nil }
+
+            var pcm = Data()
+            for line in rawStr.split(separator: "\n") {
+                let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.hasPrefix("{"),
+                   let d = s.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let b64 = obj["data"] as? String,
+                   let chunk = Data(base64Encoded: b64) {
+                    pcm.append(chunk)
+                }
+            }
+            return pcm.isEmpty ? nil : PcmAudio(pcm16Mono: pcm, sampleRate: 16000)
+        } else {
+            req.setValue("Bearer;\(cfg.volcAccessToken)", forHTTPHeaderField: "Authorization")
+            let body: [String: Any] = [
+                "app": ["appid": cfg.volcAppId, "token": cfg.volcAccessToken, "cluster": cfg.volcTtsCluster],
+                "user": ["uid": "pocketapp_ios"],
+                "audio": [
+                    "voice_type": cfg.volcTtsVoice,
+                    "encoding": "pcm",
+                    "rate": 16000,
+                    "speed_ratio": min(2.0, max(0.5, cfg.speechSpeed))
+                ],
+                "request": ["reqid": UUID().uuidString, "text": text, "operation": "query"]
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            guard let (data, resp) = try? await session.data(for: req),
+                  let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let b64 = obj["data"] as? String,
+                  let pcm = Data(base64Encoded: b64), !pcm.isEmpty else { return nil }
+            return PcmAudio(pcm16Mono: pcm, sampleRate: 16000)
+        }
+    }
+
+    private func synthesizeGeminiPcm(text: String, cfg: AppConfig) async -> PcmAudio? {
+        let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/\(cfg.geminiTtsModel):generateContent?key=\(cfg.geminiApiKey)"
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": text]]]],
+            "generationConfig": [
+                "responseModalities": ["AUDIO"],
+                "speechConfig": [
+                    "voiceConfig": ["prebuiltVoiceConfig": ["voiceName": cfg.geminiTtsVoice]]
+                ]
+            ]
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await session.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let inline = parts.first?["inlineData"] as? [String: Any],
+              let b64 = inline["data"] as? String,
+              let pcm24 = Data(base64Encoded: b64), !pcm24.isEmpty else { return nil }
+        return PcmAudio(pcm16Mono: AudioHelper.resamplePcm16Mono(pcm24, srcRate: 24000, dstRate: 16000), sampleRate: 16000)
+    }
+
+    private func synthesizeOpenAiPcm(text: String, cfg: AppConfig) async -> PcmAudio? {
+        let base = cfg.openaiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/audio/speech") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(cfg.openaiApiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": cfg.openaiTtsModel,
+            "voice": cfg.openaiTtsVoice,
+            "input": text,
+            "response_format": "pcm",
+            "speed": min(2.0, max(0.5, cfg.speechSpeed))
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await session.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code),
+              !data.isEmpty else { return nil }
+        return PcmAudio(pcm16Mono: AudioHelper.resamplePcm16Mono(data, srcRate: 24000, dstRate: 16000), sampleRate: 16000)
+    }
+}

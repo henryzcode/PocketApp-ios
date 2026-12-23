@@ -1,0 +1,209 @@
+import Combine
+import Foundation
+
+@MainActor
+final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
+    let settings = SettingsStore()
+    let memory = ConversationMemory()
+    let toolExecutor = PhoneToolExecutor()
+    let aiEngine: CloudAiEngine
+    let linkClient: PocketLinkClient
+
+    @Published var activityStatus: String = "待机中"
+    @Published var linkStatus = LinkStatus()
+
+    private var activeTurnTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
+
+    init() {
+        self.aiEngine = CloudAiEngine(toolExecutor: toolExecutor)
+        let store = self.settings
+        self.linkClient = PocketLinkClient(configProvider: { store.config })
+        self.linkClient.delegate = self
+
+        linkClient.$status
+            .receive(on: DispatchQueue.main)
+            .assign(to: &$linkStatus)
+    }
+
+    func start() {
+        linkClient.start()
+    }
+
+    func stop() {
+        activeTurnTask?.cancel()
+        linkClient.stop()
+    }
+
+    func sendManualText(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        activeTurnTask?.cancel()
+        activeTurnTask = Task {
+            await handleTextTurn(clean)
+        }
+    }
+
+    // MARK: - PocketLinkDelegate
+
+    nonisolated func pocketLinkDidWake(word: String, source: String) {
+        Task { @MainActor in
+            self.activityStatus = "已唤醒 (\(word))"
+        }
+    }
+
+    nonisolated func pocketLinkDidBargeIn(word: String) {
+        Task { @MainActor in
+            self.activeTurnTask?.cancel()
+            self.linkClient.sendTtsCancel()
+            self.activityStatus = "已打断，聆听中..."
+        }
+    }
+
+    nonisolated func pocketLinkConnectionChanged(_ connected: Bool) {
+        Task { @MainActor in
+            self.activityStatus = connected ? "ESP32 已接入（手机接管）" : "等待 ESP32 连接"
+        }
+    }
+
+    nonisolated func pocketLinkDidReceiveAudio(pcm16: Data, sampleRate: Int, durationMs: Int) {
+        Task { @MainActor in
+            self.activeTurnTask?.cancel()
+            self.activeTurnTask = Task {
+                await self.handleVoiceTurn(pcm: pcm16, sampleRate: sampleRate)
+            }
+        }
+    }
+
+    // MARK: - Turn Pipeline
+
+    private func handleVoiceTurn(pcm: Data, sampleRate: Int) async {
+        let cfg = settings.config
+        activityStatus = "正在语音识别..."
+        linkClient.sendState(face: "thinking", statusText: "识别中...")
+
+        let stt = await aiEngine.transcribe(pcm16Mono: pcm, sampleRate: sampleRate, cfg: cfg)
+        if Task.isCancelled { return }
+
+        switch stt {
+        case .failure(let err):
+            let msg = err.localizedDescription
+            activityStatus = msg
+            linkClient.sendError(msg, speak: true)
+        case .success(let transcript):
+            if transcript.isEmpty {
+                activityStatus = "未识别到有效语音"
+                linkClient.sendState(face: "neutral", statusText: "手机已连")
+                linkClient.sendTtsCancel()
+                return
+            }
+            linkClient.sendSubtitle(transcript)
+            await handleTextTurn(transcript)
+        }
+    }
+
+    private func handleTextTurn(_ userText: String) async {
+        let cfg = settings.config
+        let historyBefore = memory.recentDialogueForLlm(maxTurns: cfg.maxHistoryTurns)
+        memory.addUser(userText, maxTurns: cfg.maxHistoryTurns)
+
+        activityStatus = "思考中..."
+        linkClient.sendState(face: "thinking", statusText: "思考中...")
+
+        let llmRes = await aiEngine.chatWithTools(userText: userText, history: historyBefore, cfg: cfg) { [weak self] tool, status, summary in
+            guard let self else { return }
+            await MainActor.run {
+                self.activityStatus = summary
+                self.linkClient.sendToolStatus(tool: tool, status: status, summary: summary)
+                if status != "running" {
+                    self.memory.addToolLog(toolName: tool, summary: summary, maxTurns: cfg.maxHistoryTurns)
+                }
+            }
+        }
+        if Task.isCancelled { return }
+
+        let reply: String
+        switch llmRes {
+        case .failure(let err):
+            let msg = err.localizedDescription
+            activityStatus = msg
+            memory.addAssistant("错误：\(msg)", maxTurns: cfg.maxHistoryTurns)
+            linkClient.sendError(msg, speak: true)
+            return
+        case .success(let turn):
+            reply = turn.replyText
+        }
+
+        memory.addAssistant(reply, maxTurns: cfg.maxHistoryTurns)
+
+        guard linkClient.isConnected else {
+            activityStatus = "完成（ESP32 未连接）"
+            return
+        }
+
+        activityStatus = "合成语音中..."
+        linkClient.sendState(face: "thinking", statusText: "合成语音...")
+
+        guard let audio = await aiEngine.synthesizeSpeechPcm16k(text: reply, cfg: cfg),
+              !audio.pcm16Mono.isEmpty else {
+            linkClient.sendTtsStart(sampleRate: 16000, initialText: reply)
+            linkClient.sendTtsEnd(face: "happy", statusText: "手机已连")
+            activityStatus = "已发送文本回复"
+            return
+        }
+        if Task.isCancelled {
+            linkClient.sendTtsCancel()
+            return
+        }
+
+        await streamAudioAndTextSynced(reply: reply, pcm: audio.pcm16Mono, sampleRate: audio.sampleRate)
+        if !Task.isCancelled {
+            activityStatus = "待机中"
+        }
+    }
+
+    private func streamAudioAndTextSynced(reply: String, pcm: Data, sampleRate: Int) async {
+        activityStatus = "播报中..."
+        linkClient.sendTtsStart(sampleRate: sampleRate)
+
+        let chunkBytes = 2048 // 64 ms @ 16 kHz 16-bit mono
+        let totalChunks = (pcm.count + chunkBytes - 1) / chunkBytes
+        let chars = Array(reply)
+        var charCursor = 0
+
+        let startTime = Date()
+        let bytesPerSec = Double(sampleRate * 2)
+
+        for idx in 0..<totalChunks {
+            if Task.isCancelled {
+                linkClient.sendTtsCancel()
+                return
+            }
+            let offset = idx * chunkBytes
+            let end = min(offset + chunkBytes, pcm.count)
+            let isLast = (idx == totalChunks - 1)
+
+            let progress = min(1.0, max(0.0, Double(end) / Double(pcm.count)))
+            let targetChars = isLast ? chars.count : min(chars.count, Int(Double(chars.count) * progress))
+            if targetChars > charCursor {
+                let delta = String(chars[charCursor..<targetChars])
+                charCursor = targetChars
+                linkClient.sendTextDelta(delta)
+            }
+
+            await linkClient.sendTtsPcmChunk(pcm.subdata(in: offset..<end), isFinal: isLast)
+
+            let targetElapsedSec = (Double(end) / bytesPerSec) - 0.28
+            let actualElapsedSec = Date().timeIntervalSince(startTime)
+            if targetElapsedSec > actualElapsedSec {
+                let sleepNs = UInt64((targetElapsedSec - actualElapsedSec) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: sleepNs)
+            }
+        }
+
+        if charCursor < chars.count {
+            linkClient.sendTextDelta(String(chars[charCursor..<chars.count]))
+        }
+        linkClient.sendTtsEnd(face: "happy", statusText: "手机已连")
+    }
+}

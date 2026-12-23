@@ -10,7 +10,8 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
     let linkClient: PocketLinkClient
 
     @Published var activityStatus: String = "待机中"
-    @Published var envSyncStatus: String = "未同步"
+    @Published var envSyncStatus: String = "连接后请查看小智屏幕上的 6 位配对码"
+    @Published var wifiSyncStatus: String = "未修改"
     @Published var linkStatus = LinkStatus()
 
     private var activeTurnTask: Task<Void, Never>?
@@ -64,7 +65,51 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
     nonisolated func pocketLinkConnectionChanged(_ connected: Bool) {
         Task { @MainActor in
             self.activityStatus = connected ? "ESP32 已接入（手机接管）" : "等待 ESP32 连接"
+            if connected {
+                self.envSyncStatus = "小智屏幕已显示 6 位配对码，请输入后同步"
+            }
         }
+    }
+
+    nonisolated func pocketLinkDidReceiveWifiSetAck(ok: Bool, ssid: String, message: String) {
+        Task { @MainActor in
+            self.wifiSyncStatus = ok ? "成功：\(message)" : "失败：\(message)"
+        }
+    }
+
+    func requestShowPinOnEsp32() {
+        guard linkStatus.connected else {
+            envSyncStatus = "ESP32 未连接"
+            return
+        }
+        linkClient.sendShowPin()
+        envSyncStatus = "已唤醒小智屏幕显示 6 位配对码"
+    }
+
+    func updateEsp32Wifi(ssid: String, password: String) {
+        let cleanSsid = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSsid.isEmpty else {
+            wifiSyncStatus = "请输入新的 Wi-Fi 名称"
+            return
+        }
+        guard linkStatus.connected, !linkStatus.esp32Mac.isEmpty else {
+            wifiSyncStatus = "ESP32 未连接（请先连接后再修改 Wi-Fi）"
+            return
+        }
+        let pin = settings.config.pairPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard pin.count == 6 else {
+            wifiSyncStatus = "请先输入小智屏幕上显示的 6 位数字配对码"
+            return
+        }
+        let payloadDict: [String: String] = ["WIFI_SSID": cleanSsid, "WIFI_PASSWORD": password]
+        guard let data = try? JSONSerialization.data(withJSONObject: payloadDict),
+              let jsonStr = String(data: data, encoding: .utf8),
+              let pkt = EnvCrypto.encrypt(pin: pin, macLower: linkStatus.esp32Mac, plaintext: jsonStr) else {
+            wifiSyncStatus = "加密失败"
+            return
+        }
+        wifiSyncStatus = "正在加密下发 Wi-Fi（\(cleanSsid)）..."
+        linkClient.sendWifiSet(pkt)
     }
 
     nonisolated func pocketLinkDidReceiveEnvPushAck(ok: Bool, message: String) {

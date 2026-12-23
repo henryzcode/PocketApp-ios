@@ -227,22 +227,52 @@ private struct SettingsTabView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("加密 .env 双向同步（硬件 AES-256-GCM）") {
-                    Text("使用 ESP32-S3 硬件 AES-256-GCM + SHA-256 加密传输（零常驻内存开销），配对密码需与 ESP32 settings.json 中 companion.pair_pin 一致。")
+                Section("屏幕 6 位配对码 & 加密 .env 同步") {
+                    Text("小智连上手机后会在屏幕上自动显示 6 位随机数字配对码，输入后即可用硬件 AES-256-GCM 加密互传 .env 与修改 Wi-Fi。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    SecureField("配对密码 (PIN)", text: $store.config.pairPin)
-                    TextField("ESP32 Wi-Fi 名称（可选）", text: $wifiSsid)
-                    SecureField("ESP32 Wi-Fi 密码（可选）", text: $wifiPassword)
+                    HStack {
+                        TextField("输入屏幕 6 位数字配对码", text: Binding(
+                            get: { store.config.pairPin },
+                            set: { store.config.pairPin = String($0.filter(\.isNumber).prefix(6)) }
+                        ))
+                        .keyboardType(.numberPad)
+                        Button("重显配对码") {
+                            orchestrator.requestShowPinOnEsp32()
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     Button("从 ESP32 加密拉取 .env") {
                         orchestrator.pullEncryptedEnvFromEsp32()
                     }
                     Button("加密推送 .env 到 ESP32") {
-                        orchestrator.pushEncryptedEnvToEsp32(wifiSsid: wifiSsid, wifiPassword: wifiPassword)
+                        orchestrator.pushEncryptedEnvToEsp32()
                     }
                     Text("同步状态：\(orchestrator.envSyncStatus)")
                         .font(.caption)
                         .foregroundStyle(.green)
+                }
+
+                Section("修改 ESP32 Wi-Fi 配置") {
+                    if orchestrator.linkStatus.connected {
+                        Text(orchestrator.linkStatus.esp32WifiSsid.isEmpty
+                             ? "ESP32 已连接（\(orchestrator.linkStatus.esp32Ip)）"
+                             : "ESP32 当前 Wi-Fi：\(orchestrator.linkStatus.esp32WifiSsid)（\(orchestrator.linkStatus.esp32Ip)）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("ESP32 尚未连接（连上后即可远程修改其 Wi-Fi）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    TextField("新的 2.4GHz Wi-Fi 名称 (SSID)", text: $wifiSsid)
+                    SecureField("新的 Wi-Fi 密码", text: $wifiPassword)
+                    Button("加密下发并立即切换 ESP32 Wi-Fi") {
+                        orchestrator.updateEsp32Wifi(ssid: wifiSsid, password: wifiPassword)
+                    }
+                    Text("Wi-Fi 状态：\(orchestrator.wifiSyncStatus)")
+                        .font(.caption)
+                        .foregroundStyle(.cyan)
                 }
 
                 Section("通道选择") {

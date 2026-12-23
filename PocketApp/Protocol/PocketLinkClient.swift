@@ -10,6 +10,7 @@ struct LinkStatus: Equatable {
     var esp32Port: Int = 8765
     var esp32Device: String = ""
     var esp32Mac: String = ""
+    var esp32WifiSsid: String = ""
     var esp32IntHeap: Int = 0
     var statusText: String = "正在搜索 PocketAI..."
 }
@@ -21,6 +22,7 @@ protocol PocketLinkDelegate: AnyObject {
     func pocketLinkConnectionChanged(_ connected: Bool)
     func pocketLinkDidReceiveEnvPushAck(ok: Bool, message: String)
     func pocketLinkDidReceiveEnvPullResp(ok: Bool, saltB64: String, ivB64: String, dataB64: String, message: String)
+    func pocketLinkDidReceiveWifiSetAck(ok: Bool, ssid: String, message: String)
 }
 
 final class PocketLinkClient: ObservableObject {
@@ -155,6 +157,20 @@ final class PocketLinkClient: ObservableObject {
             "salt": challenge.saltB64,
             "iv": challenge.ivB64,
             "data": challenge.dataB64
+        ])
+    }
+
+    func sendShowPin() {
+        sendJson(["type": "show_pin"])
+    }
+
+    func sendWifiSet(_ packet: EncryptedEnvPacket) {
+        sendJson([
+            "type": "wifi_set",
+            "alg": "aes-256-gcm",
+            "salt": packet.saltB64,
+            "iv": packet.ivB64,
+            "data": packet.dataB64
         ])
     }
 
@@ -369,6 +385,7 @@ final class PocketLinkClient: ObservableObject {
             connecting = false
             let dev = (obj["device"] as? String) ?? "PocketAI-ESP32S3"
             let mac = ((obj["mac"] as? String) ?? "").lowercased()
+            let wifiSsid = (obj["wifi_ssid"] as? String) ?? ""
             let heap = (obj["int_heap"] as? Int) ?? 0
             updateStatus { s in
                 s.connected = true
@@ -376,6 +393,7 @@ final class PocketLinkClient: ObservableObject {
                 s.esp32Port = self.targetPort
                 s.esp32Device = dev
                 s.esp32Mac = mac
+                s.esp32WifiSsid = wifiSsid
                 s.esp32IntHeap = heap
                 s.statusText = "已连接 \(dev) (\(self.targetIp))"
             }
@@ -393,6 +411,13 @@ final class PocketLinkClient: ObservableObject {
                 saltB64: (obj["salt"] as? String) ?? "",
                 ivB64: (obj["iv"] as? String) ?? "",
                 dataB64: (obj["data"] as? String) ?? "",
+                message: (obj["message"] as? String) ?? ""
+            )
+
+        case "wifi_set_ack":
+            delegate?.pocketLinkDidReceiveWifiSetAck(
+                ok: (obj["ok"] as? Bool) ?? false,
+                ssid: (obj["ssid"] as? String) ?? "",
                 message: (obj["message"] as? String) ?? ""
             )
 

@@ -193,7 +193,7 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
 
             await linkClient.sendTtsPcmChunk(pcm.subdata(in: offset..<end), isFinal: isLast)
 
-            let targetElapsedSec = (Double(end) / bytesPerSec) - 0.28
+            let targetElapsedSec = (Double(end) / bytesPerSec) - 0.50
             let actualElapsedSec = Date().timeIntervalSince(startTime)
             if targetElapsedSec > actualElapsedSec {
                 let sleepNs = UInt64((targetElapsedSec - actualElapsedSec) * 1_000_000_000)

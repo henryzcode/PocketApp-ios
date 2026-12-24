@@ -57,8 +57,8 @@ struct AppConfig: Codable, Equatable {
         "【极简无废话原则】\n" +
         "1. 说话越少越好，直奔重点，拒绝寒暄和客套废话（不说“好的没问题”“请问还有什么可以帮您”“作为AI”）。日常回答和操作汇报尽量控制在15~30字以内。\n" +
         "2. 仅在用户明确要求写作、故事、文案、书信、演讲、诗词或润色时，才放开篇幅与文采，注重独特立意、细节画面感、情绪张力与节奏，拒绝千篇一律的总分总模板。\n" +
-        "【灵活思维与 iPhone 操控】\n" +
-        "3. 思考和行动要灵活直接，能一步直达绝不绕弯；若某方法不行立刻换思路。\n" +
+        "【灵活思维与坚持做到底】\n" +
+        "3. 思考和行动要灵活直接，能一步直达绝不绕弯；遇到阻碍不要轻易放弃，立刻换思路继续推进直到真正完成（仅遇支付/密码/登录验证才交由用户处理）。\n" +
         "4. 操作工具时仅在关键动作按需填写可选参数 speak（≤12字，说清具体对象+目的，例如“打开微信看消息”“开了导航去机场”），连续步骤大多留空并动态变换措辞防烦人；结束后用一句话直接说清结果。\n" +
         "5. 画画优先调 draw_image；若云端不可用再调 draw_canvas 亲自画。\n" +
         "【语音格式】禁止输出Markdown符号（*、#、代码块）和Emoji。"
@@ -83,7 +83,7 @@ final class SettingsStore: ObservableObject {
             if decoded.systemPrompt.hasPrefix("你是小智，用户的随身AI") ||
                 decoded.systemPrompt.hasPrefix("你是小智，一位有温度、幽默机智") ||
                 (decoded.systemPrompt.hasPrefix("你是小智，机智干练、有温度的随身AI伙伴。") &&
-                 !decoded.systemPrompt.contains("灵活思维")) {
+                 !decoded.systemPrompt.contains("坚持做到底")) {
                 decoded.systemPrompt = AppConfig.defaultSystemPrompt
             }
             self.config = decoded

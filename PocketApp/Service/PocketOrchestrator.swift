@@ -15,6 +15,8 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
     @Published var linkStatus = LinkStatus()
 
     private var activeTurnTask: Task<Void, Never>?
+    private var narrationTask: Task<Void, Never>?
+    private var lastNarrationTime: Date = .distantPast
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -56,6 +58,7 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
 
     nonisolated func pocketLinkDidBargeIn(word: String) {
         Task { @MainActor in
+            self.narrationTask?.cancel()
             self.activeTurnTask?.cancel()
             self.linkClient.sendTtsCancel()
             self.activityStatus = "已打断，聆听中..."
@@ -210,31 +213,44 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
         activityStatus = "思考中..."
         linkClient.sendState(face: "thinking", statusText: "思考中...")
 
-        let llmRes = await aiEngine.chatWithTools(userText: userText, history: historyBefore, cfg: cfg) { [weak self] tool, status, summary, artwork in
+        narrationTask?.cancel()
+        narrationTask = nil
+        lastNarrationTime = .distantPast
+
+        let llmRes = await aiEngine.chatWithTools(userText: userText, history: historyBefore, cfg: cfg) { [weak self] tool, status, statusLabel, spoken, artwork in
             guard let self else { return }
             await MainActor.run {
-                if !summary.isEmpty {
-                    self.activityStatus = summary
-                    self.linkClient.sendToolStatus(tool: tool, status: status, summary: summary)
+                if !statusLabel.isEmpty {
+                    self.activityStatus = statusLabel
+                    self.linkClient.sendToolStatus(tool: tool, status: status, summary: statusLabel)
                 }
-            }
-            if status == "running" {
-                let connected = await MainActor.run { self.linkClient.isConnected }
-                if cfg.voiceNarrateTools && !summary.isEmpty && connected {
-                    if let audio = await self.aiEngine.synthesizeFastLocalNarration(text: summary, cfg: cfg),
-                       !audio.pcm16Mono.isEmpty {
-                        await self.streamAudioAndTextSynced(reply: summary, pcm: audio.pcm16Mono, sampleRate: audio.sampleRate, keepTurn: true)
+                if cfg.voiceNarrateTools && !spoken.isEmpty && self.linkClient.isConnected {
+                    let now = Date()
+                    if self.narrationTask == nil && now.timeIntervalSince(self.lastNarrationTime) >= 4.5 {
+                        self.lastNarrationTime = now
+                        self.narrationTask = Task { [weak self] in
+                            guard let self else { return }
+                            if let audio = await self.aiEngine.synthesizeFastLocalNarration(text: spoken, cfg: cfg),
+                               !audio.pcm16Mono.isEmpty {
+                                await self.streamAudioAndTextSynced(reply: spoken, pcm: audio.pcm16Mono, sampleRate: audio.sampleRate, keepTurn: true)
+                            }
+                            self.narrationTask = nil
+                        }
                     }
                 }
-            } else {
+            }
+            if status != "running" {
                 await MainActor.run {
-                    self.memory.addToolLog(toolName: tool, summary: summary, maxTurns: cfg.maxHistoryTurns, imagePath: artwork?.localPngPath)
+                    self.memory.addToolLog(toolName: tool, summary: statusLabel, maxTurns: cfg.maxHistoryTurns, imagePath: artwork?.localPngPath)
                 }
                 let connected = await MainActor.run { self.linkClient.isConnected }
                 if let art = artwork, connected {
                     await self.linkClient.sendArtworkRgb565(art.esp32Rgb565, width: art.previewWidth, height: art.previewHeight, caption: art.title)
                 }
             }
+        }
+        if let pendingNarration = narrationTask {
+            await pendingNarration.value
         }
         if Task.isCancelled { return }
 

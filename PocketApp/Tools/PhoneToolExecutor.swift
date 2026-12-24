@@ -49,39 +49,45 @@ final class PhoneToolExecutor {
         "settings": "App-Prefs:"
     ]
 
+    private let speakParam: (String, String) = (
+        "string",
+        "可选极简口头说明（≤12字，格式如'开了微信找张三'/'开始导航去机场'，连续操作大多留空防打扰）"
+    )
+
     func toolDefinitions() -> [[String: Any]] {
         [
             toolDef(
                 name: "run_shortcut",
-                description: "运行 iPhone 快捷指令（Apple Shortcuts），可用于控制家居、发消息、开手电筒、切换专注模式、设闹钟或任何自定义自动化。",
+                description: "运行 iPhone 快捷指令（Apple Shortcuts）。",
                 params: [
                     "name": ("string", "快捷指令的准确名称"),
-                    "input": ("string", "可选：传递给快捷指令的文本参数")
+                    "input": ("string", "可选：传递给快捷指令的文本参数"),
+                    "speak": speakParam
                 ],
                 required: ["name"]
             ),
             toolDef(
                 name: "open_app",
                 description: "打开 iPhone 上的指定应用（支持微信、支付宝、高德地图、苹果地图、抖音、淘宝、小红书、B站、网易云音乐、音乐、备忘录、快捷指令、设置等）。",
-                params: ["app_name": ("string", "应用名称")],
+                params: ["app_name": ("string", "应用名称"), "speak": speakParam],
                 required: ["app_name"]
             ),
             toolDef(
                 name: "open_url",
                 description: "用 Safari 或关联应用打开指定网址。",
-                params: ["url": ("string", "完整 URL，例如 https://www.apple.com")],
+                params: ["url": ("string", "完整 URL"), "speak": speakParam],
                 required: ["url"]
             ),
             toolDef(
                 name: "open_maps_navigation",
                 description: "打开苹果地图发起前往目的地的路线导航。",
-                params: ["destination": ("string", "目的地名称或地址")],
+                params: ["destination": ("string", "目的地名称或地址"), "speak": speakParam],
                 required: ["destination"]
             ),
             toolDef(
                 name: "call_phone",
-                description: "拨打电话号码（会弹出系统呼叫确认）。",
-                params: ["number": ("string", "电话号码")],
+                description: "拨打电话号码。",
+                params: ["number": ("string", "电话号码"), "speak": speakParam],
                 required: ["number"]
             ),
             toolDef(
@@ -89,7 +95,8 @@ final class PhoneToolExecutor {
                 description: "打开系统短信并填入收件人号码与内容草稿。",
                 params: [
                     "number": ("string", "收件人号码"),
-                    "body": ("string", "短信正文内容")
+                    "body": ("string", "短信正文内容"),
+                    "speak": speakParam
                 ],
                 required: ["number", "body"]
             ),
@@ -101,7 +108,7 @@ final class PhoneToolExecutor {
             ),
             toolDef(
                 name: "get_clipboard",
-                description: "读取 iPhone 当前剪贴板中的文本。",
+                description: "静默读取 iPhone 当前剪贴板中的文本。",
                 params: [:],
                 required: []
             ),
@@ -111,65 +118,74 @@ final class PhoneToolExecutor {
                 params: [
                     "title": ("string", "日程标题"),
                     "minutes_from_now": ("integer", "从现在起多少分钟后开始（默认 60）"),
-                    "duration_minutes": ("integer", "持续分钟数（默认 60）")
+                    "duration_minutes": ("integer", "持续分钟数（默认 60）"),
+                    "speak": speakParam
                 ],
                 required: ["title"]
             ),
             toolDef(
                 name: "create_reminder",
-                description: "在 iPhone 提醒事项（Reminders）中添加待办提醒。",
+                description: "在 iPhone 提醒事项中添加待办提醒。",
                 params: [
                     "title": ("string", "提醒事项内容"),
-                    "minutes_from_now": ("integer", "可选：多少分钟后提醒")
+                    "minutes_from_now": ("integer", "可选：多少分钟后提醒"),
+                    "speak": speakParam
                 ],
                 required: ["title"]
             ),
             toolDef(
                 name: "get_device_status",
-                description: "获取 iPhone 当前电量、充电状态、屏幕亮度与当前时间。",
+                description: "静默获取 iPhone 当前电量、屏幕亮度与时间。",
                 params: [:],
                 required: []
             ),
             toolDef(
                 name: "draw_image",
-                description: "使用云端 AI 绘画模型（火山引擎 Seedream / Gemini / OpenAI）生成高清画作，自动保存到相册并投屏到小智屏幕。",
+                description: "使用云端 AI 绘画模型生成高清画作，自动存相册并投屏小智屏幕。",
                 params: [
-                    "prompt": ("string", "详细的画面描述提示词（含主体、构图、光影、画风）"),
-                    "title": ("string", "简短中文画作标题")
+                    "prompt": ("string", "详细的画面描述提示词"),
+                    "title": ("string", "简短中文画作标题"),
+                    "speak": speakParam
                 ],
                 required: ["prompt", "title"]
             ),
             toolDef(
                 name: "draw_canvas",
-                description: "使用内置 1024x1024 矢量画板亲自作画（零额外费用，云端绘画不可用时或画简笔画/插画时调用），自动保存相册并投屏到小智屏幕。",
+                description: "使用内置 1024x1024 矢量画板亲自作画（云端不可用时调用），自动存相册并投屏小智屏幕。",
                 params: [
                     "title": ("string", "画作中文标题"),
                     "background": ("string", "十六进制背景色，如 #0F172A"),
-                    "shapes": ("array", "图形数组，每项含 type(circle/oval/rect/round_rect/line/arc/polygon/text), color(#RRGGBB), fill(bool), stroke_width, x, y, r, w, h, x1, y1, x2, y2, points, text, size")
+                    "shapes": ("array", "图形数组：type(circle/oval/rect/round_rect/line/arc/polygon/text), color, fill, stroke_width, x, y, r, w, h, x1, y1, x2, y2, points, text, size"),
+                    "speak": speakParam
                 ],
                 required: ["title", "background", "shapes"]
             )
         ]
     }
 
-    func describeToolAction(name: String, argsJson: String) -> String {
+    func statusBarLabel(name: String, argsJson: String) -> String {
         let args = (try? JSONSerialization.jsonObject(with: Data(argsJson.utf8)) as? [String: Any]) ?? [:]
         switch name {
-        case "run_shortcut": return "正在为你运行快捷指令\(args["name"] as? String ?? "")"
-        case "open_app": return "正在帮你打开\(args["app_name"] as? String ?? "应用")"
-        case "open_url": return "正在帮你打开网页"
-        case "open_maps_navigation": return "正在开启前往\(args["destination"] as? String ?? "目的地")的导航"
-        case "call_phone": return "正在调起拨号"
-        case "compose_sms": return "正在准备短信草稿"
-        case "set_clipboard": return "正在复制到剪贴板"
-        case "get_clipboard": return "正在读取剪贴板内容"
-        case "create_calendar_event": return "正在为你创建日历日程"
-        case "create_reminder": return "正在为你添加提醒事项"
-        case "get_device_status": return "正在查看手机状态"
-        case "draw_image": return "好的，正在为你绘制\(args["title"] as? String ?? "画作")，请稍等一下"
-        case "draw_canvas": return "好的，正在用画板为你绘制\(args["title"] as? String ?? "画作")"
-        default: return "正在执行操作"
+        case "get_clipboard", "get_device_status": return "查询中..."
+        case "open_app": return "打开\(String((args["app_name"] as? String ?? "").prefix(6)))"
+        case "draw_image", "draw_canvas": return "画画中..."
+        default: return "执行中..."
         }
+    }
+
+    func extractSpokenNarration(name: String, argsJson: String) -> String {
+        if name == "get_clipboard" || name == "get_device_status" { return "" }
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJson.utf8)) as? [String: Any]) ?? [:]
+        if let llmSpeak = (args["speak"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !llmSpeak.isEmpty {
+            if llmSpeak.contains("读取屏幕") || llmSpeak.contains("查看屏幕") { return "" }
+            return String(llmSpeak.prefix(20))
+        }
+        if name == "draw_image" || name == "draw_canvas" {
+            let t = (args["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? "开始画了" : "开始画\(t)"
+        }
+        return ""
     }
 
     func execute(name: String, argsJson: String) async -> ToolResult {

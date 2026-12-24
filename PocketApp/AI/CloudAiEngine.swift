@@ -139,7 +139,7 @@ final class CloudAiEngine {
         userText: String,
         history: [ChatEntry],
         cfg: AppConfig,
-        onToolEvent: @escaping (String, String, String, RenderedArtwork?) async -> Void
+        onToolEvent: @escaping (String, String, String, String, RenderedArtwork?) async -> Void
     ) async -> Result<LlmTurnResult, Error> {
         guard let (urlStr, apiKey, model) = resolveLlmEndpoint(cfg),
               let url = URL(string: urlStr) else {
@@ -199,11 +199,19 @@ final class CloudAiEngine {
                         let fnName = (fn?["name"] as? String) ?? ""
                         let fnArgs = (fn?["arguments"] as? String) ?? "{}"
 
-                        let narration = toolExecutor.describeToolAction(name: fnName, argsJson: fnArgs)
-                        await onToolEvent(fnName, "running", narration, nil)
+                        let label = toolExecutor.statusBarLabel(name: fnName, argsJson: fnArgs)
+                        let spoken = toolExecutor.extractSpokenNarration(name: fnName, argsJson: fnArgs)
+                        let isSlowArt = (fnName == "draw_image" || fnName == "draw_canvas")
+                        await onToolEvent(fnName, "running", label, isSlowArt ? spoken : "", nil)
                         let res = await toolExecutor.execute(name: fnName, argsJson: fnArgs)
                         toolsUsed.append("\(fnName): \(res.summary)")
-                        await onToolEvent(fnName, res.ok ? "done" : "error", res.summary, res.artwork)
+                        await onToolEvent(
+                            fnName,
+                            res.ok ? "done" : "error",
+                            res.summary,
+                            (!isSlowArt && res.ok) ? spoken : "",
+                            res.artwork
+                        )
 
                         messages.append([
                             "role": "tool",

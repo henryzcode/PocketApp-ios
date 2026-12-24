@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @ObservedObject var orchestrator: PocketOrchestrator
@@ -124,7 +125,7 @@ private struct ChatBubbleView: View {
     var body: some View {
         HStack {
             if entry.role == "user" { Spacer(minLength: 40) }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 if entry.role == "tool", let name = entry.toolName {
                     Text("工具 · \(name)")
                         .font(.caption2)
@@ -132,6 +133,13 @@ private struct ChatBubbleView: View {
                 }
                 Text(entry.content)
                     .font(.subheadline)
+                if let path = entry.imagePath, let uiImg = UIImage(contentsOfFile: path) {
+                    Image(uiImage: uiImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 220, height: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -199,6 +207,10 @@ private struct ControlTabView: View {
                             )
                             lastOutput = res.summary
                         }
+                    }
+                    Button("测试画一幅日落海边画") {
+                        orchestrator.sendManualText("帮我画一幅可爱的日落海边帆船画")
+                        lastOutput = "已发送画画指令，请切回「对话」页和小智屏幕查看画作"
                     }
                 }
 
@@ -290,11 +302,22 @@ private struct SettingsTabView: View {
                             .font(.caption)
                         Slider(value: $store.config.speechSpeed, in: 0.6...1.8, step: 0.05)
                     }
+                    Toggle("操作手机/画画时实时语音播报进度", isOn: $store.config.voiceNarrateTools)
                 }
 
-                Section("火山引擎（方舟 LLM + 豆包语音）") {
+                Section("小智人设与写作风格提示词") {
+                    TextEditor(text: $store.config.systemPrompt)
+                        .frame(minHeight: 110)
+                        .font(.caption)
+                    Button("恢复推荐高质量人设/写作提示词") {
+                        store.config.systemPrompt = AppConfig.defaultSystemPrompt
+                    }
+                }
+
+                Section("火山引擎（方舟 LLM + 豆包语音 + 绘画）") {
                     SecureField("VOLC_LLM_API_KEY", text: $store.config.volcLlmApiKey)
                     TextField("VOLC_LLM_MODEL", text: $store.config.volcLlmModel)
+                    TextField("火山绘画模型 (如 doubao-seedream-3-0-t2i-250415)", text: $store.config.volcImageModel)
                     TextField("VOLC_APP_ID", text: $store.config.volcAppId)
                     SecureField("VOLC_ACCESS_TOKEN", text: $store.config.volcAccessToken)
                     TextField("VOLC_TTS_VOICE", text: $store.config.volcTtsVoice)

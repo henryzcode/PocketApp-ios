@@ -6,10 +6,19 @@ struct ToolResult {
     let ok: Bool
     let summary: String
     let payloadJson: String
+    let artwork: RenderedArtwork?
+
+    init(ok: Bool, summary: String, payloadJson: String, artwork: RenderedArtwork? = nil) {
+        self.ok = ok
+        self.summary = summary
+        self.payloadJson = payloadJson
+        self.artwork = artwork
+    }
 }
 
 final class PhoneToolExecutor {
     private let eventStore = EKEventStore()
+    var cloudImageGenerator: ((String, String) async -> RenderedArtwork?)?
 
     private let appSchemes: [String: String] = [
         "微信": "weixin://",
@@ -120,8 +129,47 @@ final class PhoneToolExecutor {
                 description: "获取 iPhone 当前电量、充电状态、屏幕亮度与当前时间。",
                 params: [:],
                 required: []
+            ),
+            toolDef(
+                name: "draw_image",
+                description: "使用云端 AI 绘画模型（火山引擎 Seedream / Gemini / OpenAI）生成高清画作，自动保存到相册并投屏到小智屏幕。",
+                params: [
+                    "prompt": ("string", "详细的画面描述提示词（含主体、构图、光影、画风）"),
+                    "title": ("string", "简短中文画作标题")
+                ],
+                required: ["prompt", "title"]
+            ),
+            toolDef(
+                name: "draw_canvas",
+                description: "使用内置 1024x1024 矢量画板亲自作画（零额外费用，云端绘画不可用时或画简笔画/插画时调用），自动保存相册并投屏到小智屏幕。",
+                params: [
+                    "title": ("string", "画作中文标题"),
+                    "background": ("string", "十六进制背景色，如 #0F172A"),
+                    "shapes": ("array", "图形数组，每项含 type(circle/oval/rect/round_rect/line/arc/polygon/text), color(#RRGGBB), fill(bool), stroke_width, x, y, r, w, h, x1, y1, x2, y2, points, text, size")
+                ],
+                required: ["title", "background", "shapes"]
             )
         ]
+    }
+
+    func describeToolAction(name: String, argsJson: String) -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJson.utf8)) as? [String: Any]) ?? [:]
+        switch name {
+        case "run_shortcut": return "正在为你运行快捷指令\(args["name"] as? String ?? "")"
+        case "open_app": return "正在帮你打开\(args["app_name"] as? String ?? "应用")"
+        case "open_url": return "正在帮你打开网页"
+        case "open_maps_navigation": return "正在开启前往\(args["destination"] as? String ?? "目的地")的导航"
+        case "call_phone": return "正在调起拨号"
+        case "compose_sms": return "正在准备短信草稿"
+        case "set_clipboard": return "正在复制到剪贴板"
+        case "get_clipboard": return "正在读取剪贴板内容"
+        case "create_calendar_event": return "正在为你创建日历日程"
+        case "create_reminder": return "正在为你添加提醒事项"
+        case "get_device_status": return "正在查看手机状态"
+        case "draw_image": return "好的，正在为你绘制\(args["title"] as? String ?? "画作")，请稍等一下"
+        case "draw_canvas": return "好的，正在用画板为你绘制\(args["title"] as? String ?? "画作")"
+        default: return "正在执行操作"
+        }
     }
 
     func execute(name: String, argsJson: String) async -> ToolResult {
@@ -165,9 +213,48 @@ final class PhoneToolExecutor {
             )
         case "get_device_status":
             return await getDeviceStatus()
+        case "draw_image":
+            return await drawImage(
+                prompt: args["prompt"] as? String ?? "",
+                title: args["title"] as? String ?? "小智画作"
+            )
+        case "draw_canvas":
+            return drawCanvas(args: args)
         default:
             return ToolResult(ok: false, summary: "未知工具 \(name)", payloadJson: "{\"error\":\"unknown tool\"}")
         }
+    }
+
+    private func drawImage(prompt: String, title: String) async -> ToolResult {
+        if let gen = cloudImageGenerator, let art = await gen(prompt, title) {
+            return ToolResult(
+                ok: true,
+                summary: "已绘制「\(art.title)」并保存到相册",
+                payloadJson: jsonEncode(["ok": true, "title": art.title, "shown_on_esp32": true]),
+                artwork: art
+            )
+        }
+        return ToolResult(
+            ok: false,
+            summary: "云端绘画未配置或不可用，请改用 draw_canvas 矢量画板亲自作画",
+            payloadJson: "{\"error\":\"cloud_image_unavailable\",\"hint\":\"call draw_canvas tool with detailed vector shapes on 1024x1024 canvas instead\"}"
+        )
+    }
+
+    private func drawCanvas(args: [String: Any]) -> ToolResult {
+        let title = (args["title"] as? String) ?? "小智画作"
+        let bg = (args["background"] as? String) ?? "#0F172A"
+        let shapes = (args["shapes"] as? [[String: Any]]) ?? []
+        guard !shapes.isEmpty,
+              let art = CanvasPainter.renderVectorArtwork(title: title, backgroundHex: bg, shapes: shapes) else {
+            return ToolResult(ok: false, summary: "画板绘制失败", payloadJson: "{\"error\":\"invalid shapes\"}")
+        }
+        return ToolResult(
+            ok: true,
+            summary: "已用画板绘制「\(art.title)」并保存到相册",
+            payloadJson: jsonEncode(["ok": true, "title": art.title, "shown_on_esp32": true]),
+            artwork: art
+        )
     }
 
     private func runShortcut(name: String, input: String) async -> ToolResult {

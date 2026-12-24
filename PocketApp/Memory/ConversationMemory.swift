@@ -6,13 +6,15 @@ struct ChatEntry: Codable, Identifiable, Equatable {
     let role: String // "user", "assistant", "tool"
     let content: String
     let toolName: String?
+    let imagePath: String?
     let timestamp: Date
 
-    init(role: String, content: String, toolName: String? = nil) {
+    init(role: String, content: String, toolName: String? = nil, imagePath: String? = nil) {
         self.id = UUID()
         self.role = role
         self.content = content
         self.toolName = toolName
+        self.imagePath = imagePath
         self.timestamp = Date()
     }
 }
@@ -38,8 +40,8 @@ final class ConversationMemory: ObservableObject {
         append(ChatEntry(role: "assistant", content: text), maxTurns: maxTurns)
     }
 
-    func addToolLog(toolName: String, summary: String, maxTurns: Int) {
-        append(ChatEntry(role: "tool", content: summary, toolName: toolName), maxTurns: maxTurns)
+    func addToolLog(toolName: String, summary: String, maxTurns: Int, imagePath: String? = nil) {
+        append(ChatEntry(role: "tool", content: summary, toolName: toolName, imagePath: imagePath), maxTurns: maxTurns)
     }
 
     func recentDialogueForLlm(maxTurns: Int) -> [ChatEntry] {

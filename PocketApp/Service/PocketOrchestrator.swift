@@ -210,13 +210,29 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
         activityStatus = "思考中..."
         linkClient.sendState(face: "thinking", statusText: "思考中...")
 
-        let llmRes = await aiEngine.chatWithTools(userText: userText, history: historyBefore, cfg: cfg) { [weak self] tool, status, summary in
+        let llmRes = await aiEngine.chatWithTools(userText: userText, history: historyBefore, cfg: cfg) { [weak self] tool, status, summary, artwork in
             guard let self else { return }
             await MainActor.run {
-                self.activityStatus = summary
-                self.linkClient.sendToolStatus(tool: tool, status: status, summary: summary)
-                if status != "running" {
-                    self.memory.addToolLog(toolName: tool, summary: summary, maxTurns: cfg.maxHistoryTurns)
+                if !summary.isEmpty {
+                    self.activityStatus = summary
+                    self.linkClient.sendToolStatus(tool: tool, status: status, summary: summary)
+                }
+            }
+            if status == "running" {
+                let connected = await MainActor.run { self.linkClient.isConnected }
+                if cfg.voiceNarrateTools && !summary.isEmpty && connected {
+                    if let audio = await self.aiEngine.synthesizeFastLocalNarration(text: summary, cfg: cfg),
+                       !audio.pcm16Mono.isEmpty {
+                        await self.streamAudioAndTextSynced(reply: summary, pcm: audio.pcm16Mono, sampleRate: audio.sampleRate, keepTurn: true)
+                    }
+                }
+            } else {
+                await MainActor.run {
+                    self.memory.addToolLog(toolName: tool, summary: summary, maxTurns: cfg.maxHistoryTurns, imagePath: artwork?.localPngPath)
+                }
+                let connected = await MainActor.run { self.linkClient.isConnected }
+                if let art = artwork, connected {
+                    await self.linkClient.sendArtworkRgb565(art.esp32Rgb565, width: art.previewWidth, height: art.previewHeight, caption: art.title)
                 }
             }
         }
@@ -247,7 +263,7 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
         guard let audio = await aiEngine.synthesizeSpeechPcm16k(text: reply, cfg: cfg),
               !audio.pcm16Mono.isEmpty else {
             linkClient.sendTtsStart(sampleRate: 16000, initialText: reply)
-            linkClient.sendTtsEnd(face: "happy", statusText: "手机已连")
+            linkClient.sendTtsEnd(face: "happy", statusText: "手机已连", keepTurn: false)
             activityStatus = "已发送文本回复"
             return
         }
@@ -256,14 +272,14 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
             return
         }
 
-        await streamAudioAndTextSynced(reply: reply, pcm: audio.pcm16Mono, sampleRate: audio.sampleRate)
+        await streamAudioAndTextSynced(reply: reply, pcm: audio.pcm16Mono, sampleRate: audio.sampleRate, keepTurn: false)
         if !Task.isCancelled {
             activityStatus = "待机中"
         }
     }
 
-    private func streamAudioAndTextSynced(reply: String, pcm: Data, sampleRate: Int) async {
-        activityStatus = "播报中..."
+    private func streamAudioAndTextSynced(reply: String, pcm: Data, sampleRate: Int, keepTurn: Bool = false) async {
+        activityStatus = keepTurn ? reply : "播报中..."
         linkClient.sendTtsStart(sampleRate: sampleRate)
 
         let chunkBytes = 2048 // 64 ms @ 16 kHz 16-bit mono
@@ -304,6 +320,15 @@ final class PocketOrchestrator: ObservableObject, PocketLinkDelegate {
         if charCursor < chars.count {
             linkClient.sendTextDelta(String(chars[charCursor..<chars.count]))
         }
-        linkClient.sendTtsEnd(face: "happy", statusText: "手机已连")
+        if keepTurn {
+            let totalAudioSec = Double(pcm.count) / bytesPerSec
+            let remainSec = max(0.0, min(1.2, totalAudioSec - Date().timeIntervalSince(startTime)))
+            if remainSec > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remainSec * 1_000_000_000))
+            }
+            linkClient.sendTtsEnd(face: "thinking", statusText: "执行中...", keepTurn: true)
+        } else {
+            linkClient.sendTtsEnd(face: "happy", statusText: "手机已连", keepTurn: false)
+        }
     }
 }

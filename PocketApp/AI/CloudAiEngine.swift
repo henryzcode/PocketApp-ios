@@ -139,13 +139,17 @@ final class CloudAiEngine {
         userText: String,
         history: [ChatEntry],
         cfg: AppConfig,
-        onToolEvent: @escaping (String, String, String) async -> Void
+        onToolEvent: @escaping (String, String, String, RenderedArtwork?) async -> Void
     ) async -> Result<LlmTurnResult, Error> {
         guard let (urlStr, apiKey, model) = resolveLlmEndpoint(cfg),
               let url = URL(string: urlStr) else {
             return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "请先在设置页配置火山方舟 / Gemini / OpenAI 密钥"
             ]))
+        }
+
+        toolExecutor.cloudImageGenerator = { [weak self] prompt, title in
+            await self?.generateCloudImage(prompt: prompt, title: title, cfg: cfg)
         }
 
         var messages: [[String: Any]] = [["role": "system", "content": cfg.systemPrompt]]
@@ -157,7 +161,7 @@ final class CloudAiEngine {
         let tools = toolExecutor.toolDefinitions()
         var toolsUsed: [String] = []
 
-        for _ in 0..<5 {
+        for _ in 0..<10 {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -168,7 +172,7 @@ final class CloudAiEngine {
                 "messages": messages,
                 "tools": tools,
                 "tool_choice": "auto",
-                "temperature": 0.5
+                "temperature": 0.7
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
@@ -195,10 +199,11 @@ final class CloudAiEngine {
                         let fnName = (fn?["name"] as? String) ?? ""
                         let fnArgs = (fn?["arguments"] as? String) ?? "{}"
 
-                        await onToolEvent(fnName, "running", "正在执行 \(fnName)...")
+                        let narration = toolExecutor.describeToolAction(name: fnName, argsJson: fnArgs)
+                        await onToolEvent(fnName, "running", narration, nil)
                         let res = await toolExecutor.execute(name: fnName, argsJson: fnArgs)
                         toolsUsed.append("\(fnName): \(res.summary)")
-                        await onToolEvent(fnName, res.ok ? "done" : "error", res.summary)
+                        await onToolEvent(fnName, res.ok ? "done" : "error", res.summary, res.artwork)
 
                         messages.append([
                             "role": "tool",
@@ -219,6 +224,98 @@ final class CloudAiEngine {
             }
         }
         return .success(LlmTurnResult(replyText: "操作已完成。", toolsUsed: toolsUsed))
+    }
+
+    // MARK: - 2.5 Cloud AI Image Generation (画画)
+
+    func generateCloudImage(prompt: String, title: String, cfg: AppConfig) async -> RenderedArtwork? {
+        if !cfg.volcLlmApiKey.isEmpty && !cfg.volcImageModel.isEmpty {
+            if let art = await generateOpenAiStyleImage(
+                urlStr: "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+                apiKey: cfg.volcLlmApiKey,
+                model: cfg.volcImageModel,
+                prompt: prompt,
+                title: title
+            ) { return art }
+        }
+        if cfg.hasGemini {
+            if let art = await generateGeminiImage(prompt: prompt, title: title, cfg: cfg) { return art }
+        }
+        if cfg.hasOpenAi && !cfg.openaiImageModel.isEmpty {
+            let base = cfg.openaiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let art = await generateOpenAiStyleImage(
+                urlStr: "\(base)/images/generations",
+                apiKey: cfg.openaiApiKey,
+                model: cfg.openaiImageModel,
+                prompt: prompt,
+                title: title
+            ) { return art }
+        }
+        return nil
+    }
+
+    private func generateOpenAiStyleImage(urlStr: String, apiKey: String, model: String, prompt: String, title: String) async -> RenderedArtwork? {
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "model": model,
+            "prompt": prompt,
+            "size": "1024x1024",
+            "response_format": "b64_json"
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await session.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = root["data"] as? [[String: Any]],
+              let first = arr.first else { return nil }
+
+        if let b64 = first["b64_json"] as? String, let raw = Data(base64Encoded: b64) {
+            return CanvasPainter.decodeImageDataAndSave(raw, title: title)
+        }
+        if let imgUrlStr = first["url"] as? String, let imgUrl = URL(string: imgUrlStr),
+           let (imgData, imgResp) = try? await session.data(from: imgUrl),
+           let imgCode = (imgResp as? HTTPURLResponse)?.statusCode, (200..<300).contains(imgCode) {
+            return CanvasPainter.decodeImageDataAndSave(imgData, title: title)
+        }
+        return nil
+    }
+
+    private func generateGeminiImage(prompt: String, title: String, cfg: AppConfig) async -> RenderedArtwork? {
+        let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-preview-image-generation:generateContent?key=\(cfg.geminiApiKey)"
+        guard let url = URL(string: urlStr) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "contents": [["parts": [["text": prompt]]]],
+            "generationConfig": ["responseModalities": ["TEXT", "IMAGE"]]
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, resp) = try? await session.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200..<300).contains(code),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else { return nil }
+        for part in parts {
+            if let inline = part["inlineData"] as? [String: Any],
+               let b64 = inline["data"] as? String,
+               let raw = Data(base64Encoded: b64) {
+                return CanvasPainter.decodeImageDataAndSave(raw, title: title)
+            }
+        }
+        return nil
+    }
+
+    func synthesizeFastLocalNarration(text: String, cfg: AppConfig) async -> PcmAudio? {
+        if let local = await systemTts.synthesizePcm16k(text: text, speechSpeed: min(1.9, max(0.6, cfg.speechSpeed * 1.05))) {
+            return local
+        }
+        return await synthesizeSpeechPcm16k(text: text, cfg: cfg)
     }
 
     private func resolveLlmEndpoint(_ cfg: AppConfig) -> (String, String, String)? {

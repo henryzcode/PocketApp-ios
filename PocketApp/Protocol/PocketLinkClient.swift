@@ -128,8 +128,38 @@ final class PocketLinkClient: ObservableObject {
         try? await ws.send(.data(frame))
     }
 
-    func sendTtsEnd(face: String = "happy", statusText: String = "手机已连") {
-        sendJson(["type": "tts_end", "face": face, "status": statusText])
+    func sendTtsEnd(face: String = "happy", statusText: String = "手机已连", keepTurn: Bool = false) {
+        var dict: [String: Any] = ["type": "tts_end", "face": face, "status": statusText]
+        if keepTurn { dict["keep_turn"] = true }
+        sendJson(dict)
+    }
+
+    func sendArtworkRgb565(_ rgb565: Data, width: Int, height: Int, caption: String) async {
+        guard let ws = webSocketTask else { return }
+        sendJson([
+            "type": "img_start",
+            "width": width,
+            "height": height,
+            "caption": String(caption.prefix(40))
+        ])
+        let chunkSize = 4096
+        var offset = 0
+        var seq: UInt16 = 0
+        while offset < rgb565.count {
+            let end = min(offset + chunkSize, rgb565.count)
+            let isLast = (end >= rgb565.count)
+            var frame = Data(capacity: 4 + (end - offset))
+            frame.append(0x03) // RGB565 artwork downlink
+            frame.append(isLast ? 0x01 : 0x00)
+            frame.append(UInt8(seq & 0xFF))
+            frame.append(UInt8((seq >> 8) & 0xFF))
+            frame.append(rgb565.subdata(in: offset..<end))
+            try? await ws.send(.data(frame))
+            offset = end
+            seq &+= 1
+            try? await Task.sleep(nanoseconds: 8_000_000)
+        }
+        sendJson(["type": "img_end"])
     }
 
     func sendTtsCancel() {

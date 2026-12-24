@@ -51,74 +51,74 @@ final class PhoneToolExecutor {
 
     private let speakParam: (String, String) = (
         "string",
-        "可选极简口头说明（≤12字，格式如'开了微信找张三'/'开始导航去机场'，连续操作大多留空防打扰）"
+        "可选简短播报(≤12字,如'开了微信找张三';多数留空)"
     )
 
     func toolDefinitions() -> [[String: Any]] {
         [
             toolDef(
                 name: "run_shortcut",
-                description: "运行 iPhone 快捷指令（Apple Shortcuts）。",
+                description: "运行iPhone快捷指令",
                 params: [
-                    "name": ("string", "快捷指令的准确名称"),
-                    "input": ("string", "可选：传递给快捷指令的文本参数"),
+                    "name": ("string", "快捷指令名"),
+                    "input": ("string", "可选输入文本"),
                     "speak": speakParam
                 ],
                 required: ["name"]
             ),
             toolDef(
                 name: "open_app",
-                description: "打开 iPhone 上的指定应用（支持微信、支付宝、高德地图、苹果地图、抖音、淘宝、小红书、B站、网易云音乐、音乐、备忘录、快捷指令、设置等）。",
-                params: ["app_name": ("string", "应用名称"), "speak": speakParam],
+                description: "打开iPhone应用(微信/支付宝/高德/地图/抖音/淘宝/小红书/B站/音乐/备忘录/设置等)",
+                params: ["app_name": ("string", "应用名"), "speak": speakParam],
                 required: ["app_name"]
             ),
             toolDef(
                 name: "open_url",
-                description: "用 Safari 或关联应用打开指定网址。",
-                params: ["url": ("string", "完整 URL"), "speak": speakParam],
+                description: "打开网址",
+                params: ["url": ("string", "URL"), "speak": speakParam],
                 required: ["url"]
             ),
             toolDef(
                 name: "open_maps_navigation",
-                description: "打开苹果地图发起前往目的地的路线导航。",
-                params: ["destination": ("string", "目的地名称或地址"), "speak": speakParam],
+                description: "苹果地图导航",
+                params: ["destination": ("string", "目的地"), "speak": speakParam],
                 required: ["destination"]
             ),
             toolDef(
                 name: "call_phone",
-                description: "拨打电话号码。",
-                params: ["number": ("string", "电话号码"), "speak": speakParam],
+                description: "拨打电话",
+                params: ["number": ("string", "号码"), "speak": speakParam],
                 required: ["number"]
             ),
             toolDef(
                 name: "compose_sms",
-                description: "打开系统短信并填入收件人号码与内容草稿。",
+                description: "发短信草稿",
                 params: [
                     "number": ("string", "收件人号码"),
-                    "body": ("string", "短信正文内容"),
+                    "body": ("string", "正文"),
                     "speak": speakParam
                 ],
                 required: ["number", "body"]
             ),
             toolDef(
                 name: "set_clipboard",
-                description: "将文本写入 iPhone 剪贴板。",
-                params: ["text": ("string", "要复制的文本")],
+                description: "写入剪贴板",
+                params: ["text": ("string", "文本")],
                 required: ["text"]
             ),
             toolDef(
                 name: "get_clipboard",
-                description: "静默读取 iPhone 当前剪贴板中的文本。",
+                description: "静默读剪贴板",
                 params: [:],
                 required: []
             ),
             toolDef(
                 name: "create_calendar_event",
-                description: "在 iPhone 系统日历中创建一条日程。",
+                description: "创建日历日程",
                 params: [
-                    "title": ("string", "日程标题"),
-                    "minutes_from_now": ("integer", "从现在起多少分钟后开始（默认 60）"),
-                    "duration_minutes": ("integer", "持续分钟数（默认 60）"),
+                    "title": ("string", "标题"),
+                    "minutes_from_now": ("integer", "多少分钟后开始,默认60"),
+                    "duration_minutes": ("integer", "时长分钟,默认60"),
                     "speak": speakParam
                 ],
                 required: ["title"]

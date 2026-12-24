@@ -182,16 +182,28 @@ final class CloudAiEngine {
             await self?.generateCloudImage(prompt: prompt, title: title, cfg: cfg)
         }
 
-        var messages: [[String: Any]] = [["role": "system", "content": cfg.systemPrompt]]
-        for h in history {
-            messages.append(["role": h.role, "content": h.content])
-        }
-        messages.append(["role": "user", "content": userText])
+        let initBuilt = buildInitialMessages(
+            baseSystemPrompt: cfg.systemPrompt,
+            history: history,
+            userText: userText
+        )
+        var messages = initBuilt.0
+        var currentUserIdx = initBuilt.1
+        let olderSummary = initBuilt.2
+        var collapsedSteps: [String] = []
 
         let tools = toolExecutor.toolDefinitions()
         var toolsUsed: [String] = []
 
         for round in 0..<20 {
+            compactMessagesForRound(
+                messages: &messages,
+                currentUserIdx: &currentUserIdx,
+                baseSystemPrompt: cfg.systemPrompt,
+                olderHistorySummary: olderSummary,
+                collapsedSteps: &collapsedSteps,
+                round: round
+            )
             let candidates = resolveLlmCandidates(cfg)
             if round > 0 {
                 let paceSec: TimeInterval = (candidates.first?.isGemini == true) ? 0.95 : 0.45
@@ -347,6 +359,127 @@ final class CloudAiEngine {
             }
         }
         return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [NSLocalizedDescriptionKey: lastErr]))
+    }
+
+    private func buildInitialMessages(
+        baseSystemPrompt: String,
+        history: [ChatEntry],
+        userText: String
+    ) -> ([[String: Any]], Int, String) {
+        let recent = Array(history.suffix(4))
+        let olderCount = max(0, history.count - recent.count)
+        let older = Array(history.prefix(olderCount).suffix(12))
+        let olderSummary: String = older.isEmpty ? "" : String(
+            older.map { h in
+                let tag = h.role == "user" ? "U" : "A"
+                let snippet = h.content.replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(65)
+                return "\(tag):\(snippet)"
+            }.joined(separator: " / ").prefix(650)
+        )
+
+        var list: [[String: Any]] = []
+        let sysContent = olderSummary.isEmpty ? baseSystemPrompt : "\(baseSystemPrompt)\n[较早对话摘要] \(olderSummary)"
+        list.append(["role": "system", "content": sysContent])
+        for h in recent {
+            let trimmed = h.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = trimmed.count > 420 ? String(trimmed.prefix(410)) + "…" : trimmed
+            list.append(["role": h.role, "content": clean])
+        }
+        let userIdx = list.count
+        list.append(["role": "user", "content": userText])
+        return (list, userIdx, olderSummary)
+    }
+
+    private func compactMessagesForRound(
+        messages: inout [[String: Any]],
+        currentUserIdx: inout Int,
+        baseSystemPrompt: String,
+        olderHistorySummary: String,
+        collapsedSteps: inout [String],
+        round: Int
+    ) {
+        // 1. Shed older pre-turn chat history once inside multi-step tool loop
+        if round >= 2 && currentUserIdx > 1 {
+            let canKeepPair = currentUserIdx >= 3 &&
+                (messages[currentUserIdx - 2]["role"] as? String) == "user" &&
+                (messages[currentUserIdx - 1]["role"] as? String) == "assistant"
+            let dropEnd = canKeepPair ? (currentUserIdx - 2) : currentUserIdx
+            if dropEnd > 1 {
+                messages.removeSubrange(1..<dropEnd)
+                currentUserIdx -= (dropEnd - 1)
+            }
+            for k in 1..<currentUserIdx {
+                if let c = messages[k]["content"] as? String, c.count > 160 {
+                    messages[k]["content"] = String(c.prefix(150)) + "…"
+                }
+            }
+        }
+
+        // 2. Compress older tool outputs beyond the latest 2 tool rounds
+        let assistantToolIndices = messages.indices.filter { i in
+            (messages[i]["role"] as? String) == "assistant" &&
+                ((messages[i]["tool_calls"] as? [[String: Any]])?.isEmpty == false)
+        }
+        let recentBoundary = assistantToolIndices.count >= 2 ? assistantToolIndices[assistantToolIndices.count - 2] : -1
+        if recentBoundary > 0 {
+            for i in 0..<recentBoundary {
+                guard (messages[i]["role"] as? String) == "tool",
+                      let c = messages[i]["content"] as? String, c.count > 120 else { continue }
+                messages[i]["content"] = String(c.replacingOccurrences(of: "\n", with: " ").prefix(90)) + "…(已压缩)"
+            }
+        }
+
+        // 3. Hard char budget (~11.5K chars) via atomic round eviction
+        func totalChars() -> Int {
+            messages.reduce(0) { acc, m in
+                let data = try? JSONSerialization.data(withJSONObject: m)
+                return acc + (data?.count ?? 64)
+            }
+        }
+
+        var guardCount = 0
+        while totalChars() > 11_500 && guardCount < 12 {
+            guardCount += 1
+            if currentUserIdx > 1 {
+                messages.removeSubrange(1..<currentUserIdx)
+                currentUserIdx = 1
+                continue
+            }
+            var groups: [ClosedRange<Int>] = []
+            var p = currentUserIdx + 1
+            while p < messages.count {
+                if (messages[p]["role"] as? String) == "assistant" &&
+                    ((messages[p]["tool_calls"] as? [[String: Any]])?.isEmpty == false) {
+                    var end = p
+                    while end + 1 < messages.count && (messages[end + 1]["role"] as? String) == "tool" {
+                        end += 1
+                    }
+                    groups.append(p...end)
+                    p = end + 1
+                } else {
+                    p += 1
+                }
+            }
+            guard groups.count >= 3, let oldest = groups.first else { break }
+            if let tcs = messages[oldest.lowerBound]["tool_calls"] as? [[String: Any]] {
+                let names = tcs.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+                if !names.isEmpty { collapsedSteps.append(names.joined(separator: "+")) }
+            }
+            messages.removeSubrange(oldest)
+        }
+
+        var sysText = baseSystemPrompt
+        if round < 2 && !olderHistorySummary.isEmpty {
+            sysText += "\n[较早对话摘要] \(olderHistorySummary)"
+        }
+        if !collapsedSteps.isEmpty {
+            sysText += "\n[较早已完成步骤] \(collapsedSteps.suffix(12).joined(separator: " -> "))"
+        }
+        if !messages.isEmpty {
+            messages[0]["content"] = sysText
+        }
     }
 
     private func sanitizeMessages(_ messages: [[String: Any]], isGemini: Bool) -> [[String: Any]] {

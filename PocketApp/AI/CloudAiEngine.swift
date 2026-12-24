@@ -5,10 +5,28 @@ struct LlmTurnResult {
     let toolsUsed: [String]
 }
 
+private struct LlmEndpoint {
+    let provider: String
+    let url: String
+    let apiKey: String
+    let model: String
+    var key: String { "\(provider):\(model)" }
+    var isGemini: Bool { provider == "gemini" }
+}
+
 final class CloudAiEngine {
     private let toolExecutor: PhoneToolExecutor
     private let systemTts = SystemTtsSynthesizer()
     private let session: URLSession
+    private let stateLock = NSLock()
+    private var endpointCooldownUntil: [String: Date] = [:]
+    private var lastLlmCallAt: Date = .distantPast
+
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
 
     init(toolExecutor: PhoneToolExecutor) {
         self.toolExecutor = toolExecutor
@@ -31,16 +49,29 @@ final class CloudAiEngine {
         }()
 
         if useVolc && cfg.hasVolcSpeech {
-            let res = await transcribeVolcengine(wav: wav, cfg: cfg)
+            var res = await transcribeVolcengine(wav: wav, cfg: cfg)
+            if case .success = res { return res }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            res = await transcribeVolcengine(wav: wav, cfg: cfg)
             if case .success = res { return res }
             if cfg.hasGroq || cfg.hasOpenAi {
-                return await transcribeWhisper(wav: wav, cfg: cfg)
+                let alt = await transcribeWhisper(wav: wav, cfg: cfg)
+                if case .success = alt { return alt }
             }
             return res
         }
 
         if cfg.hasGroq || cfg.hasOpenAi {
-            return await transcribeWhisper(wav: wav, cfg: cfg)
+            var res = await transcribeWhisper(wav: wav, cfg: cfg)
+            if case .success = res { return res }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            res = await transcribeWhisper(wav: wav, cfg: cfg)
+            if case .success = res { return res }
+            if cfg.hasVolcSpeech {
+                let alt = await transcribeVolcengine(wav: wav, cfg: cfg)
+                if case .success = alt { return alt }
+            }
+            return res
         }
 
         return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [
@@ -141,8 +172,7 @@ final class CloudAiEngine {
         cfg: AppConfig,
         onToolEvent: @escaping (String, String, String, String, RenderedArtwork?) async -> Void
     ) async -> Result<LlmTurnResult, Error> {
-        guard let (urlStr, apiKey, model) = resolveLlmEndpoint(cfg),
-              let url = URL(string: urlStr) else {
+        if resolveLlmCandidates(cfg).isEmpty {
             return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "请先在设置页配置火山方舟 / Gemini / OpenAI 密钥"
             ]))
@@ -161,32 +191,30 @@ final class CloudAiEngine {
         let tools = toolExecutor.toolDefinitions()
         var toolsUsed: [String] = []
 
-        for _ in 0..<10 {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-            let payload: [String: Any] = [
-                "model": model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "temperature": 0.7
-            ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-            do {
-                let (data, resp) = try await session.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                guard (200..<300).contains(code) else {
-                    let msg = String(data: data, encoding: .utf8)?.prefix(120) ?? ""
-                    return .failure(NSError(domain: "PocketApp", code: code, userInfo: [
-                        NSLocalizedDescriptionKey: "LLM HTTP \(code): \(msg)"
-                    ]))
+        for round in 0..<20 {
+            let candidates = resolveLlmCandidates(cfg)
+            if round > 0 {
+                let paceSec: TimeInterval = (candidates.first?.isGemini == true) ? 0.95 : 0.45
+                let elapsed = withStateLock { Date().timeIntervalSince(lastLlmCallAt) }
+                if elapsed >= 0 && elapsed < paceSec {
+                    try? await Task.sleep(nanoseconds: UInt64((paceSec - elapsed) * 1_000_000_000))
                 }
-                guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let choices = root["choices"] as? [[String: Any]],
+            }
+
+            let respRes = await callLlmWithFailover(
+                messages: messages,
+                tools: tools,
+                candidates: candidates,
+                onStatus: { note in
+                    await onToolEvent("llm_retry", "running", note, "", nil)
+                }
+            )
+
+            switch respRes {
+            case .failure(let err):
+                return .failure(err)
+            case .success(let root):
+                guard let choices = root["choices"] as? [[String: Any]],
                       let msg = choices.first?["message"] as? [String: Any] else {
                     return .failure(NSError(domain: "PocketApp", code: -3, userInfo: [NSLocalizedDescriptionKey: "LLM 响应解析失败"]))
                 }
@@ -227,11 +255,108 @@ final class CloudAiEngine {
                 if !reply.isEmpty {
                     return .success(LlmTurnResult(replyText: reply, toolsUsed: toolsUsed))
                 }
-            } catch {
-                return .failure(error)
             }
         }
         return .success(LlmTurnResult(replyText: "操作已完成。", toolsUsed: toolsUsed))
+    }
+
+    private func callLlmWithFailover(
+        messages: [[String: Any]],
+        tools: [[String: Any]],
+        candidates: [LlmEndpoint],
+        onStatus: (String) async -> Void
+    ) async -> Result<[String: Any], Error> {
+        var lastErr = "无可用大模型通道"
+        let multi = candidates.count > 1
+
+        for (idx, ep) in candidates.enumerated() {
+            guard let url = URL(string: ep.url) else { continue }
+            let attempts = multi ? 2 : 3
+            let safeMsgs = sanitizeMessages(messages, isGemini: ep.isGemini)
+
+            for attempt in 0..<attempts {
+                withStateLock { lastLlmCallAt = Date() }
+
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(ep.apiKey)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                let payload: [String: Any] = [
+                    "model": ep.model,
+                    "messages": safeMsgs,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "temperature": 0.7
+                ]
+                req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+                do {
+                    let (data, resp) = try await session.data(for: req)
+                    let httpResp = resp as? HTTPURLResponse
+                    let code = httpResp?.statusCode ?? -1
+                    if (200..<300).contains(code) {
+                        withStateLock { _ = endpointCooldownUntil.removeValue(forKey: ep.key) }
+                        if let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                            return .success(root)
+                        }
+                        lastErr = "LLM 响应解析失败"
+                        break
+                    }
+
+                    let bodyPreview = String(data: data, encoding: .utf8)?.prefix(120) ?? ""
+                    lastErr = "LLM HTTP \(code) (\(ep.model)): \(bodyPreview)"
+                    let isRateLimit = (code == 429)
+                    let isServerBusy = (code == 500 || code == 502 || code == 503 || code == 504)
+
+                    if isRateLimit || isServerBusy {
+                        if attempt + 1 < attempts {
+                            let retryHeader = httpResp?.value(forHTTPHeaderField: "Retry-After").flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+                            let waitSec: Double = {
+                                if let r = retryHeader { return min(7.0, max(1.2, r)) }
+                                return isRateLimit ? Double(attempt + 1) * 1.8 : Double(attempt + 1) * 1.2
+                            }()
+                            await onStatus(isRateLimit ? "触发限流(429)，等待重试..." : "模型繁忙(\(code))，自动重试...")
+                            try? await Task.sleep(nanoseconds: UInt64(waitSec * 1_000_000_000))
+                            continue
+                        }
+                        withStateLock {
+                            endpointCooldownUntil[ep.key] = Date().addingTimeInterval(isRateLimit ? 45 : 20)
+                        }
+                        if idx + 1 < candidates.count {
+                            await onStatus("主模型繁忙(\(code))，自动切换备用模型...")
+                        }
+                        break
+                    }
+
+                    if idx + 1 < candidates.count {
+                        withStateLock {
+                            endpointCooldownUntil[ep.key] = Date().addingTimeInterval(300)
+                        }
+                        break
+                    }
+                    return .failure(NSError(domain: "PocketApp", code: code, userInfo: [NSLocalizedDescriptionKey: lastErr]))
+                } catch {
+                    lastErr = error.localizedDescription
+                    if attempt + 1 < attempts {
+                        await onStatus("网络波动，自动重试...")
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    } else if idx + 1 < candidates.count {
+                        await onStatus("切换备用通道继续...")
+                    }
+                }
+            }
+        }
+        return .failure(NSError(domain: "PocketApp", code: -1, userInfo: [NSLocalizedDescriptionKey: lastErr]))
+    }
+
+    private func sanitizeMessages(_ messages: [[String: Any]], isGemini: Bool) -> [[String: Any]] {
+        if isGemini { return messages }
+        return messages.map { m in
+            guard (m["role"] as? String) == "assistant" else { return m }
+            var clean: [String: Any] = ["role": "assistant", "content": m["content"] ?? ""]
+            if let tc = m["tool_calls"] { clean["tool_calls"] = tc }
+            return clean
+        }
     }
 
     // MARK: - 2.5 Cloud AI Image Generation (画画)
@@ -326,19 +451,52 @@ final class CloudAiEngine {
         return await synthesizeSpeechPcm16k(text: text, cfg: cfg)
     }
 
-    private func resolveLlmEndpoint(_ cfg: AppConfig) -> (String, String, String)? {
-        let p = cfg.llmProvider
-        if (p == "volcengine" || p == "auto") && cfg.hasVolcLlm {
-            return (cfg.volcLlmUrl, cfg.volcLlmApiKey, cfg.volcLlmModel)
+    private func resolveLlmCandidates(_ cfg: AppConfig) -> [LlmEndpoint] {
+        var raw: [LlmEndpoint] = []
+        let geminiUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+        func addVolc() {
+            if cfg.hasVolcLlm {
+                raw.append(LlmEndpoint(provider: "volcengine", url: cfg.volcLlmUrl, apiKey: cfg.volcLlmApiKey, model: cfg.volcLlmModel))
+            }
         }
-        if (p == "gemini" || p == "auto") && cfg.hasGemini {
-            return ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", cfg.geminiApiKey, cfg.geminiModel)
+        func addGeminiPrimary() {
+            if cfg.hasGemini {
+                raw.append(LlmEndpoint(provider: "gemini", url: geminiUrl, apiKey: cfg.geminiApiKey, model: cfg.geminiModel))
+            }
         }
-        if (p == "openai" || p == "auto") && cfg.hasOpenAi {
-            let base = cfg.openaiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            return ("\(base)/chat/completions", cfg.openaiApiKey, cfg.openaiModel)
+        func addGeminiFallbacks() {
+            if cfg.hasGemini {
+                for fb in ["gemini-2.5-flash-lite", "gemini-2.0-flash"] where cfg.geminiModel.lowercased() != fb {
+                    raw.append(LlmEndpoint(provider: "gemini", url: geminiUrl, apiKey: cfg.geminiApiKey, model: fb))
+                }
+            }
         }
-        return nil
+        func addOpenAi() {
+            if cfg.hasOpenAi {
+                let base = cfg.openaiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                raw.append(LlmEndpoint(provider: "openai", url: "\(base)/chat/completions", apiKey: cfg.openaiApiKey, model: cfg.openaiModel))
+            }
+        }
+
+        switch cfg.llmProvider {
+        case "gemini":
+            addGeminiPrimary(); addGeminiFallbacks(); addVolc(); addOpenAi()
+        case "openai":
+            addOpenAi(); addVolc(); addGeminiPrimary(); addGeminiFallbacks()
+        default:
+            addVolc(); addGeminiPrimary(); addOpenAi(); addGeminiFallbacks()
+        }
+
+        var seen = Set<String>()
+        let dedup = raw.filter { seen.insert($0.key).inserted }
+        let now = Date()
+        let snap = withStateLock { endpointCooldownUntil }
+        let ready = dedup.filter { (snap[$0.key] ?? .distantPast) <= now }
+        let cooling = dedup
+            .filter { (snap[$0.key] ?? .distantPast) > now }
+            .sorted { (snap[$0.key] ?? .distantPast) < (snap[$1.key] ?? .distantPast) }
+        return ready + cooling
     }
 
     // MARK: - 3. Text-to-Speech (TTS -> 16 kHz PCM)
